@@ -80,8 +80,9 @@ jobs:
       - name: Tests ausfuehren
         run: dotnet test ModernUninstaller.sln -c Release --no-build --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
 
-      - name: Testergebnisse hochladen
-        if: ${{ always() }}
+      # Nur bei Fehlern, damit in der Artefaktliste sonst nur die beiden EXEs stehen.
+      - name: Testergebnisse hochladen (nur bei Fehlern)
+        if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
           name: TestResults
@@ -112,15 +113,9 @@ jobs:
             $exe = "dist/$rid/ModernUninstaller.exe"
             if (-not (Test-Path $exe) -or (Get-Item $exe).Length -eq 0) { throw "$exe fehlt oder ist leer" }
             Copy-Item $exe "dist/ModernUninstaller-$rid.exe"
+            $hash = (Get-FileHash "dist/ModernUninstaller-$rid.exe" -Algorithm SHA256).Hash.ToLower()
+            Write-Host "SHA256 ModernUninstaller-$rid.exe: $hash"
           }
-
-          Push-Location dist
-          Get-ChildItem ModernUninstaller-win-*.exe | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Set-Content -Encoding ascii SHA256SUMS
-          Get-Content SHA256SUMS
-          Pop-Location
 
       - name: Windows-EXE-Architekturen kontrollieren
         if: ${{ env.PUBLISH == 'true' }}
@@ -141,17 +136,68 @@ jobs:
             Write-Host ('{0}: Architektur 0x{1:X4}, GUI-Subsystem, Version {2}' -f $path, $machine, $version)
           }
 
-      - name: EXE-Dateien und SHA256 hochladen
+      # archive: false (upload-artifact v7) laedt jede EXE ohne ZIP hoch; der Artefaktname ist der Dateiname.
+      # Artefakte laufen nach retention-days ab. Dauerhaft liegen die EXEs im Release "Aktueller Build" (Job unten).
+      - name: EXE x64 hochladen (ohne ZIP)
         if: ${{ env.PUBLISH == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ModernUninstaller-Windows
-          path: |
-            dist/ModernUninstaller-win-x64.exe
-            dist/ModernUninstaller-win-arm64.exe
-            dist/SHA256SUMS
+          path: dist/ModernUninstaller-win-x64.exe
+          archive: false
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
+
+      - name: EXE ARM64 hochladen (ohne ZIP)
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/ModernUninstaller-win-arm64.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+  # Jeder Build auf main (und jeder manuelle "build"-Lauf) ersetzt das Vorab-Release "latest-build".
+  # Dort liegen die beiden EXEs dauerhaft und ohne ZIP: .../releases/tag/latest-build
+  latest:
+    name: Aktueller Build als Release
+    needs: build
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.target == 'build') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: latest-build-release
+      cancel-in-progress: false
+    steps:
+      - name: Build-Artefakte herunterladen
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ModernUninstaller-win-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256-Pruefsummen erzeugen
+        working-directory: dist
+        run: |
+          ls -la
+          sha256sum ModernUninstaller-win-x64.exe ModernUninstaller-win-arm64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Release "latest-build" ersetzen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest-build --cleanup-tag --yes || true
+          gh release create latest-build \
+            dist/ModernUninstaller-win-x64.exe \
+            dist/ModernUninstaller-win-arm64.exe \
+            dist/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Aktueller Build ($(date -u +%Y-%m-%d) · ${GITHUB_SHA::7})" \
+            --notes "Automatisch gebaut aus Commit ${GITHUB_SHA::7} auf main. Wird bei jedem Build ersetzt. Download: ModernUninstaller-win-x64.exe (normale PCs) oder ModernUninstaller-win-arm64.exe (Windows auf ARM, z. B. Snapdragon)."
 
   release:
     name: Release bei v*-Tag
@@ -163,10 +209,15 @@ jobs:
       contents: write
     steps:
       - name: Build-Artefakte herunterladen
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          name: ModernUninstaller-Windows
+          pattern: ModernUninstaller-win-*
           path: dist
+          merge-multiple: true
+
+      - name: SHA256-Pruefsummen erzeugen
+        working-directory: dist
+        run: sha256sum ModernUninstaller-win-x64.exe ModernUninstaller-win-arm64.exe > SHA256SUMS
 
       - name: GitHub-Release erstellen und EXEs anhaengen
         uses: softprops/action-gh-release@v2
